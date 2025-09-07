@@ -19,7 +19,8 @@ import {
   where,
   updateDoc,
   onSnapshot,
-  limit
+  limit,
+  getDoc
 } from 'firebase/firestore';
 import {
   PlusIcon,
@@ -133,7 +134,7 @@ const NuevaCotizacionPage = () => {
     }
   };
 
-  // 1. CORREGIR LA BÚSQUEDA DE PRODUCTOS - añadir modelosCompatiblesTexto
+  // BÚSQUEDA DE PRODUCTOS - incluye modelosCompatiblesTexto
   const searchProducts = async (searchTerm) => {
     if (!searchTerm.trim()) {
       setFilteredProductos([]);
@@ -162,7 +163,7 @@ const NuevaCotizacionPage = () => {
         const modelosCompatibles = producto.modelosCompatiblesIds || [];
         const modelosCompatiblesText = modelosCompatibles.join(' ').toLowerCase();
         
-        // AGREGAR BÚSQUEDA EN modelosCompatiblesTexto
+        // BUSCAR EN modelosCompatiblesTexto
         const modelosCompatiblesTexto = (producto.modelosCompatiblesTexto || '').toLowerCase();
 
         return nombre.includes(searchTermLower) ||
@@ -195,8 +196,6 @@ const NuevaCotizacionPage = () => {
 
     return () => clearTimeout(timeoutId);
   }, [searchTerm]);
-
-
 
   // Escuchar cotizaciones pendientes
   useEffect(() => {
@@ -271,7 +270,7 @@ const NuevaCotizacionPage = () => {
     }
   }, [cotizacionActiva, clientes, empleados]);
 
-    // Actualizar el total cuando cambian los items
+  // Actualizar el total cuando cambian los items
   useEffect(() => {
     const total = parseFloat(cotizacionActiva?.totalCotizacion || 0);
     setPaymentData(prev => ({
@@ -464,154 +463,195 @@ const NuevaCotizacionPage = () => {
     setShowQuantityModal(true);
   };
 
+  const [showCotizacionDetails, setShowCotizacionDetails] = useState(false);
+  // NUEVAS FUNCIONES PARA MANEJO DE LOTES FIFO EN COTIZACIONES
+
+  // Función para obtener lotes disponibles ordenados por FIFO
+  const obtenerLotesDisponiblesFIFO = async (productoId) => {
+    try {
+      const lotesQuery = query(
+        collection(db, 'lotes'),
+        where('productoId', '==', productoId),
+        where('stockRestante', '>', 0),
+        where('estado', '==', 'activo'),
+        orderBy('fechaIngreso', 'asc')
+      );
+      
+      const lotesSnapshot = await getDocs(lotesQuery);
+      return lotesSnapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      }));
+    } catch (error) {
+      console.error("Error al obtener lotes disponibles:", error);
+      throw error;
+    }
+  };
+
+  // Función para crear items separados automáticamente por lote
+  const crearItemsSeparadosPorLote = async (producto, cantidadTotal, precioVenta, lotesDisponibles) => {
+    const itemsSeparados = [];
+    let cantidadPendiente = cantidadTotal;
+    let contadorItem = 1;
+
+    for (const lote of lotesDisponibles) {
+      if (cantidadPendiente <= 0) break;
+
+      const cantidadDelLote = Math.min(cantidadPendiente, lote.stockRestante);
+      const gananciaUnitaria = precioVenta - lote.precioCompraUnitario;
+      const gananciaTotal = cantidadDelLote * gananciaUnitaria;
+
+      const item = {
+        productoId: producto.id,
+        nombreProducto: producto.nombre,
+        marca: producto.marca || '',
+        codigoTienda: producto.codigoTienda || '',
+        color: producto.color || '',
+        // AGREGAR CAMPOS FALTANTES DEL PRODUCTO
+        medida: producto.medida || 'N/A',
+        precioCompraDefault: parseFloat(producto.precioCompraDefault || 0),
+        precioVentaMinimo: parseFloat(producto.precioVentaMinimo || 0),
+        descripcion: producto.descripcion || '',
+        // CAMPOS EXISTENTES
+        cantidad: cantidadDelLote,
+        precioVentaUnitario: precioVenta.toFixed(2),
+        subtotal: (cantidadDelLote * precioVenta).toFixed(2),
+        // DATOS DEL LOTE ESPECÍFICO PARA COTIZACIÓN
+        loteId: lote.id,
+        numeroLote: lote.numeroLote,
+        precioCompraUnitario: lote.precioCompraUnitario,
+        gananciaUnitaria: gananciaUnitaria,
+        gananciaTotal: gananciaTotal,
+        // IDENTIFICADOR PARA FUTURAS VENTAS
+        loteOriginal: {
+          id: lote.id,
+          numeroLote: lote.numeroLote,
+          precioCompraUnitario: lote.precioCompraUnitario,
+          fechaIngreso: lote.fechaIngreso
+        }
+      };
+
+      itemsSeparados.push(item);
+      cantidadPendiente -= cantidadDelLote;
+      contadorItem++;
+    }
+
+    if (cantidadPendiente > 0) {
+      throw new Error(`Stock insuficiente. Faltan ${cantidadPendiente} unidades del producto.`);
+    }
+
+    return itemsSeparados;
+  };
+
+  // Agregar producto a cotización - ACTUALIZADO CON SEPARACIÓN POR LOTES
+  const handleAddProductToCotizacion = async () => {
+    if (!cotizacionActiva?.id || !selectedProduct) return;
+
+    // Verificar si el producto ya existe en la cotización
+    const existsInCotizacion = itemsCotizacionActiva.some(item => item.productoId === selectedProduct.id);
+    if (existsInCotizacion) {
+      alert('Este producto ya ha sido añadido a la cotización. Edite la cantidad en la tabla.');
+      setShowQuantityModal(false);
+      return;
+    }
+
+    if ((selectedProduct.stockActual || 0) < quantity) {
+      alert(`Stock insuficiente para ${selectedProduct.nombre}. Stock disponible: ${selectedProduct.stockActual || 0}`);
+      return;
+    }
+
+    try {
+      // OBTENER LOTES DISPONIBLES PARA SIMULAR LA DISTRIBUCIÓN
+      const lotesDisponibles = await obtenerLotesDisponiblesFIFO(selectedProduct.id);
+      
+      // CREAR ITEMS SEPARADOS POR LOTE
+      const itemsSeparados = await crearItemsSeparadosPorLote(
+        selectedProduct, 
+        quantity, 
+        precioVenta, 
+        lotesDisponibles
+      );
+
+      await runTransaction(db, async (transaction) => {
+        const cotizacionRef = doc(db, 'cotizaciones', cotizacionActiva.id);
+        const cotizacionSnap = await transaction.get(cotizacionRef);
+        
+        if (!cotizacionSnap.exists()) {
+          throw new Error("Cotización no encontrada");
+        }
+
+        let totalSubtotal = 0;
+        let totalGanancia = 0;
+
+        // AGREGAR CADA ITEM SEPARADO POR LOTE
+        for (const item of itemsSeparados) {
+          const itemRef = doc(collection(db, 'cotizaciones', cotizacionActiva.id, 'itemsCotizacion'));
+          
+          transaction.set(itemRef, {
+            ...item,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+
+          totalSubtotal += parseFloat(item.subtotal);
+          totalGanancia += parseFloat(item.gananciaTotal);
+        }
+
+        // ACTUALIZAR TOTALES EN LA COTIZACIÓN
+        const currentTotal = parseFloat(cotizacionSnap.data().totalCotizacion || 0);
+        const currentGananciaTotal = parseFloat(cotizacionSnap.data().gananciaTotalCotizacion || 0);
+        
+        const updatedTotal = currentTotal + totalSubtotal;
+        const updatedGananciaTotal = currentGananciaTotal + totalGanancia;
+
+        transaction.update(cotizacionRef, {
+          totalCotizacion: parseFloat(updatedTotal.toFixed(2)),
+          gananciaTotalCotizacion: parseFloat(updatedGananciaTotal.toFixed(2)), // CAMPO OCULTO
+          updatedAt: serverTimestamp(),
+        });
+      });
+
+      setShowQuantityModal(false);
+      alert(`Producto agregado exitosamente y separado automáticamente en ${itemsSeparados.length} lote(s) FIFO`);
+    } catch (err) {
+      console.error("Error al agregar producto:", err);
+      setError("Error al agregar producto a la cotización: " + err.message);
+    }
+  };
 
   // Función para obtener el precio de compra FIFO real
-const obtenerPrecioCompraFIFO = async (productoId) => {
-  try {
-    // Buscar el primer lote disponible en la colección principal 'lotes'
-    const lotesQuery = query(
-      collection(db, 'lotes'), // Colección principal, no subcolección
-      where('productoId', '==', productoId),
-      where('stockRestante', '>', 0),
-      where('estado', '==', 'activo'),
-      orderBy('fechaIngreso', 'asc'),
-      limit(1)
-    );
-    
-    const lotesSnapshot = await getDocs(lotesQuery);
-    
-    if (!lotesSnapshot.empty) {
-      const primerLote = lotesSnapshot.docs[0].data();
-      return parseFloat(primerLote.precioCompraUnitario || 0);
-    } else {
-      // Si no hay lotes disponibles, usar precio por defecto del producto
-      const productRef = doc(db, 'productos', productoId);
-      const productSnap = await getDoc(productRef);
+  const obtenerPrecioCompraFIFO = async (productoId) => {
+    try {
+      const lotesQuery = query(
+        collection(db, 'lotes'),
+        where('productoId', '==', productoId),
+        where('stockRestante', '>', 0),
+        where('estado', '==', 'activo'),
+        orderBy('fechaIngreso', 'asc'),
+        limit(1)
+      );
       
-      if (productSnap.exists()) {
-        return parseFloat(productSnap.data().precioCompraDefault || 0);
+      const lotesSnapshot = await getDocs(lotesQuery);
+      
+      if (!lotesSnapshot.empty) {
+        const primerLote = lotesSnapshot.docs[0].data();
+        return parseFloat(primerLote.precioCompraUnitario || 0);
+      } else {
+        // Si no hay lotes disponibles, usar precio por defecto del producto
+        const productRef = doc(db, 'productos', productoId);
+        const productSnap = await getDoc(productRef);
+        
+        if (productSnap.exists()) {
+          return parseFloat(productSnap.data().precioCompraDefault || 0);
+        }
+        
+        return 0;
       }
-      
+    } catch (error) {
+      console.error(`Error al obtener precio FIFO para producto ${productoId}:`, error);
       return 0;
     }
-  } catch (error) {
-    console.error(`Error al obtener precio FIFO para producto ${productoId}:`, error);
-    return 0;
-  }
-};
-
-
-  // Agregar producto a cotización
-  // Agregar producto a cotización - VERSIÓN CON PRECIO FIFO REAL
-const handleAddProductToCotizacion = async () => {
-  if (!cotizacionActiva?.id || !selectedProduct) return;
-
-  try {
-    const cotizacionItemsRef = collection(db, 'cotizaciones', cotizacionActiva.id, 'itemsCotizacion');
-    const existingItemQuery = query(cotizacionItemsRef, where('productoId', '==', selectedProduct.id));
-    const existingItemSnapshot = await getDocs(existingItemQuery);
-
-    await runTransaction(db, async (transaction) => {
-      const productRef = doc(db, 'productos', selectedProduct.id);
-      const cotizacionRef = doc(db, 'cotizaciones', cotizacionActiva.id);
-
-      const productSnap = await transaction.get(productRef);
-      const cotizacionSnap = await transaction.get(cotizacionRef);
-
-      if (!productSnap.exists() || !cotizacionSnap.exists()) {
-        throw new Error("Producto o cotización no encontrada");
-      }
-
-      // OBTENER LOS DATOS MÁS RECIENTES DEL PRODUCTO
-      const productData = productSnap.data();
-      
-      // OBTENER PRECIO DE COMPRA FIFO REAL (NO EL POR DEFECTO)
-      const precioCompraFIFO = await obtenerPrecioCompraFIFO(selectedProduct.id);
-      
-      // CALCULAR GANANCIA UNITARIA CON PRECIO FIFO REAL
-      const gananciaUnitaria = precioVenta - precioCompraFIFO;
-      
-      let itemRef;
-      let newQuantity;
-      let oldSubtotal = 0;
-      let oldGananciaTotal = 0;
-
-      if (!existingItemSnapshot.empty) {
-        const existingItemDoc = existingItemSnapshot.docs[0];
-        itemRef = existingItemDoc.ref;
-        const existingItemData = existingItemDoc.data();
-        oldSubtotal = parseFloat(existingItemData.subtotal || 0);
-        oldGananciaTotal = parseFloat(existingItemData.gananciaTotal || 0);
-        newQuantity = existingItemData.cantidad + quantity;
-        
-        // RECALCULAR GANANCIA CON PRECIO FIFO ACTUALIZADO
-        const newGananciaTotal = newQuantity * gananciaUnitaria;
-        const newSubtotal = newQuantity * precioVenta;
-
-        transaction.update(itemRef, {
-          cantidad: newQuantity,
-          subtotal: newSubtotal,
-          precioVentaUnitario: precioVenta,
-          // CAMPOS OCULTOS CON PRECIO FIFO REAL
-          precioCompraUnitario: precioCompraFIFO, // PRECIO FIFO REAL
-          gananciaUnitaria: gananciaUnitaria, // GANANCIA REAL
-          gananciaTotal: newGananciaTotal, // GANANCIA TOTAL REAL
-          color: productData.color || '',
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        itemRef = doc(cotizacionItemsRef);
-        newQuantity = quantity;
-        const newSubtotal = newQuantity * precioVenta;
-        const newGananciaTotal = newQuantity * gananciaUnitaria;
-
-        // GUARDAR TODOS LOS DATOS DEL PRODUCTO, INCLUYENDO PRECIO FIFO REAL
-        transaction.set(itemRef, {
-          productoId: selectedProduct.id,
-          nombreProducto: productData.nombre || selectedProduct.nombre,
-          marca: productData.marca || selectedProduct.marca || '',
-          codigoTienda: productData.codigoTienda || selectedProduct.codigoTienda || '',
-          descripcion: productData.descripcion || selectedProduct.descripcion || '',
-          color: productData.color || selectedProduct.color || '',
-          cantidad: newQuantity,
-          precioVentaUnitario: precioVenta,
-          subtotal: newSubtotal,
-          // CAMPOS OCULTOS CON PRECIO FIFO REAL
-          precioCompraUnitario: precioCompraFIFO, // PRECIO FIFO REAL
-          gananciaUnitaria: gananciaUnitaria, // GANANCIA REAL
-          gananciaTotal: newGananciaTotal, // GANANCIA TOTAL REAL
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        
-        oldGananciaTotal = 0;
-      }
-
-      // ACTUALIZAR TOTALES EN LA COTIZACIÓN CON GANANCIA REAL
-      const currentTotal = parseFloat(cotizacionSnap.data().totalCotizacion || 0);
-      const currentGananciaTotal = parseFloat(cotizacionSnap.data().gananciaTotalCotizacion || 0);
-      
-      const finalItemSubtotal = newQuantity * precioVenta;
-      const finalItemGanancia = newQuantity * gananciaUnitaria;
-      
-      const updatedTotal = currentTotal - oldSubtotal + finalItemSubtotal;
-      const updatedGananciaTotal = currentGananciaTotal - oldGananciaTotal + finalItemGanancia;
-
-      transaction.update(cotizacionRef, {
-        totalCotizacion: parseFloat(updatedTotal.toFixed(2)),
-        // GANANCIA TOTAL REAL CON PRECIO FIFO
-        gananciaTotalCotizacion: parseFloat(updatedGananciaTotal.toFixed(2)), // OCULTO
-        updatedAt: serverTimestamp(),
-      });
-    });
-
-    setShowQuantityModal(false);
-    alert('Producto agregado exitosamente con precio FIFO real');
-  } catch (err) {
-    console.error("Error al agregar producto:", err);
-    setError("Error al agregar producto a la cotización");
-  }
-};
+  };
 
   // Abrir modal de edición de item
   const handleEditItem = (item) => {
@@ -621,73 +661,70 @@ const handleAddProductToCotizacion = async () => {
     setShowEditItemModal(true);
   };
 
-  // Actualizar item de cotización
-  // Actualizar item de cotización - VERSIÓN ACTUALIZADA CON GANANCIA OCULTA
   // Actualizar item de cotización - VERSIÓN CON PRECIO FIFO REAL
-const handleUpdateItem = async () => {
-  if (!cotizacionActiva?.id || !editingItem) return;
+  const handleUpdateItem = async () => {
+    if (!cotizacionActiva?.id || !editingItem) return;
 
-  try {
-    await runTransaction(db, async (transaction) => {
-      const itemRef = doc(db, 'cotizaciones', cotizacionActiva.id, 'itemsCotizacion', editingItem.id);
-      const cotizacionRef = doc(db, 'cotizaciones', cotizacionActiva.id);
+    try {
+      await runTransaction(db, async (transaction) => {
+        const itemRef = doc(db, 'cotizaciones', cotizacionActiva.id, 'itemsCotizacion', editingItem.id);
+        const cotizacionRef = doc(db, 'cotizaciones', cotizacionActiva.id);
 
-      const cotizacionSnap = await transaction.get(cotizacionRef);
-      
-      if (!cotizacionSnap.exists()) {
-        throw new Error("Cotización no encontrada");
-      }
+        const cotizacionSnap = await transaction.get(cotizacionRef);
+        
+        if (!cotizacionSnap.exists()) {
+          throw new Error("Cotización no encontrada");
+        }
 
-      // OBTENER PRECIO DE COMPRA FIFO ACTUALIZADO
-      const precioCompraFIFO = await obtenerPrecioCompraFIFO(editingItem.productoId);
-      
-      // CALCULAR NUEVA GANANCIA CON PRECIO FIFO REAL
-      const nuevaGananciaUnitaria = editPrecio - precioCompraFIFO;
-      
-      // CÁLCULOS ANTIGUOS PARA RESTAR DEL TOTAL
-      const oldSubtotal = parseFloat(editingItem.subtotal || 0);
-      const oldGananciaTotal = parseFloat(editingItem.gananciaTotal || 0);
-      
-      // CÁLCULOS NUEVOS CON PRECIO FIFO REAL
-      const newSubtotal = editQuantity * editPrecio;
-      const newGananciaTotal = editQuantity * nuevaGananciaUnitaria;
+        // OBTENER PRECIO DE COMPRA FIFO ACTUALIZADO
+        const precioCompraFIFO = await obtenerPrecioCompraFIFO(editingItem.productoId);
+        
+        // CALCULAR NUEVA GANANCIA CON PRECIO FIFO REAL
+        const nuevaGananciaUnitaria = editPrecio - precioCompraFIFO;
+        
+        // CÁLCULOS ANTIGUOS PARA RESTAR DEL TOTAL
+        const oldSubtotal = parseFloat(editingItem.subtotal || 0);
+        const oldGananciaTotal = parseFloat(editingItem.gananciaTotal || 0);
+        
+        // CÁLCULOS NUEVOS CON PRECIO FIFO REAL
+        const newSubtotal = editQuantity * editPrecio;
+        const newGananciaTotal = editQuantity * nuevaGananciaUnitaria;
 
-      // ACTUALIZAR EL ITEM CON PRECIO FIFO REAL
-      transaction.update(itemRef, {
-        cantidad: editQuantity,
-        precioVentaUnitario: editPrecio,
-        subtotal: newSubtotal,
-        // ACTUALIZAR CAMPOS OCULTOS CON PRECIO FIFO REAL
-        precioCompraUnitario: precioCompraFIFO, // PRECIO FIFO REAL ACTUALIZADO
-        gananciaUnitaria: nuevaGananciaUnitaria, // GANANCIA REAL
-        gananciaTotal: newGananciaTotal, // GANANCIA TOTAL REAL
-        updatedAt: serverTimestamp(),
+        // ACTUALIZAR EL ITEM CON PRECIO FIFO REAL
+        transaction.update(itemRef, {
+          cantidad: editQuantity,
+          precioVentaUnitario: editPrecio,
+          subtotal: newSubtotal,
+          // ACTUALIZAR CAMPOS OCULTOS CON PRECIO FIFO REAL
+          precioCompraUnitario: precioCompraFIFO, // PRECIO FIFO REAL ACTUALIZADO
+          gananciaUnitaria: nuevaGananciaUnitaria, // GANANCIA REAL
+          gananciaTotal: newGananciaTotal, // GANANCIA TOTAL REAL
+          updatedAt: serverTimestamp(),
+        });
+
+        // ACTUALIZAR TOTALES EN LA COTIZACIÓN CON GANANCIA REAL
+        const currentTotal = parseFloat(cotizacionSnap.data().totalCotizacion || 0);
+        const currentGananciaTotal = parseFloat(cotizacionSnap.data().gananciaTotalCotizacion || 0);
+        
+        const updatedTotal = currentTotal - oldSubtotal + newSubtotal;
+        const updatedGananciaTotal = currentGananciaTotal - oldGananciaTotal + newGananciaTotal;
+
+        transaction.update(cotizacionRef, {
+          totalCotizacion: parseFloat(updatedTotal.toFixed(2)),
+          // ACTUALIZAR GANANCIA TOTAL REAL CON PRECIO FIFO
+          gananciaTotalCotizacion: parseFloat(updatedGananciaTotal.toFixed(2)), // OCULTO
+          updatedAt: serverTimestamp(),
+        });
       });
 
-      // ACTUALIZAR TOTALES EN LA COTIZACIÓN CON GANANCIA REAL
-      const currentTotal = parseFloat(cotizacionSnap.data().totalCotizacion || 0);
-      const currentGananciaTotal = parseFloat(cotizacionSnap.data().gananciaTotalCotizacion || 0);
-      
-      const updatedTotal = currentTotal - oldSubtotal + newSubtotal;
-      const updatedGananciaTotal = currentGananciaTotal - oldGananciaTotal + newGananciaTotal;
+      setShowEditItemModal(false);
+      alert('Producto actualizado exitosamente con precio FIFO real');
+    } catch (err) {
+      console.error("Error al actualizar item:", err);
+      setError("Error al actualizar producto");
+    }
+  };
 
-      transaction.update(cotizacionRef, {
-        totalCotizacion: parseFloat(updatedTotal.toFixed(2)),
-        // ACTUALIZAR GANANCIA TOTAL REAL CON PRECIO FIFO
-        gananciaTotalCotizacion: parseFloat(updatedGananciaTotal.toFixed(2)), // OCULTO
-        updatedAt: serverTimestamp(),
-      });
-    });
-
-    setShowEditItemModal(false);
-    alert('Producto actualizado exitosamente con precio FIFO real');
-  } catch (err) {
-    console.error("Error al actualizar item:", err);
-    setError("Error al actualizar producto");
-  }
-};
-
-  // Eliminar item de cotización
   // Eliminar item de cotización - VERSIÓN ACTUALIZADA CON GANANCIA OCULTA
   const handleRemoveItem = async (itemId, subtotal) => {
     if (!cotizacionActiva?.id || !itemId) return;
@@ -756,15 +793,15 @@ const handleUpdateItem = async () => {
 
     try {
       const cotizacionRef = doc(db, 'cotizaciones', cotizacionActiva.id);
-    await updateDoc(cotizacionRef, {
-      estado: 'pendiente',
-      metodoPago: paymentData.isMixedPayment ? 'mixto' : (paymentData.paymentMethods[0]?.method || metodoPago || 'efectivo'),
-      paymentData: paymentData, // AÑADIR ESTA LÍNEA
-      placaMoto: placaMoto || null,
-      observaciones: observaciones || '',
-      fechaGuardado: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+      await updateDoc(cotizacionRef, {
+        estado: 'pendiente',
+        metodoPago: paymentData.isMixedPayment ? 'mixto' : (paymentData.paymentMethods[0]?.method || metodoPago || 'efectivo'),
+        paymentData: paymentData, // AÑADIR ESTA LÍNEA
+        placaMoto: placaMoto || null,
+        observaciones: observaciones || '',
+        fechaGuardado: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
 
       alert('Cotización guardada como PENDIENTE exitosamente. Ve al índice de cotizaciones para confirmarla.');
       
@@ -796,201 +833,213 @@ const handleUpdateItem = async () => {
     label: `${empleado.nombre} ${empleado.apellido || ''} - ${empleado.puesto || ''}`.trim()
   }));
 
-  
-
   if (!user) return null;
 
   return (
-  <Layout title="Nueva Cotización">
-    <div className="min-h-screen bg-gray-50 py-6">
-      {/* CAMBIAR max-w-7xl por max-w-full y agregar padding más amplio */}
-      <div className="max-w-full mx-auto px-6 sm:px-8 lg:px-12">
-        {error && (
-          <div className="fixed top-4 right-4 bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded z-50">
-            {error}
-          </div>
-        )}
+    <Layout title="Nueva Cotización">
+      <div className="min-h-screen bg-gray-50 py-6">
+        {/* CAMBIAR max-w-7xl por max-w-full y agregar padding más amplio */}
+        <div className="max-w-full mx-auto px-6 sm:px-8 lg:px-12">
+          {error && (
+            <div className="fixed top-4 right-4 bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded z-50">
+              {error}
+            </div>
+          )}
 
           <div className="bg-white rounded-xl shadow-lg overflow-hidden">
 
             <div className="grid grid-cols-12 gap-6 p-6">
-              {/* Panel Izquierdo - Cotizaciones Borrador */}
-              <div className="col-span-12 lg:col-span-4">
-                <div className="bg-gray-50 rounded-lg p-4 mb-6">
-                  <h2 className="text-lg font-semibold mb-4 text-gray-800">Cotizaciones Borrador</h2>
-                  <button
-                    onClick={handleNuevaCotizacion}
-                    className="w-full bg-blue-600 hover:bg-blue-700 text-white px-4 py-3 rounded-lg flex items-center justify-center mb-4 transition-colors"
-                    disabled={loading}
-                  >
-                    <PlusIcon className="h-5 w-5 mr-2" />
-                    Nueva Cotización
-                  </button>
+  {/* Panel Izquierdo - Cotizaciones Borrador - CAMBIO: de col-span-4 a col-span-3 */}
+  <div className="col-span-12 lg:col-span-3">
+    <div className="bg-gray-50 rounded-lg p-4 mb-6">
+      <h2 className="text-lg font-semibold mb-4 text-gray-800">Cotizaciones Borrador</h2>
+      <button
+        onClick={handleNuevaCotizacion}
+        className="w-full bg-blue-600 hover:bg-blue-700 text-white px-4 py-3 rounded-lg flex items-center justify-center mb-4 transition-colors"
+        disabled={loading}
+      >
+        <PlusIcon className="h-5 w-5 mr-2" />
+        Nueva Cotización
+      </button>
 
-                  <div className="max-h-64 overflow-y-auto space-y-2">
-                    {cotizacionesPendientes.length === 0 ? (
-                      <p className="text-gray-500 text-center py-4">No hay cotizaciones en borrador</p>
-                    ) : (
-                      cotizacionesPendientes.map(cotizacion => (
-                        <div
-                          key={cotizacion.id}
-                          className={`p-3 border rounded-lg cursor-pointer transition-all hover:shadow-md ${
-                            cotizacionActiva?.id === cotizacion.id
-                              ? 'bg-blue-50 border-blue-500 shadow-md'
-                              : 'bg-white hover:bg-gray-50 border-gray-200'
-                          }`}
-                          onClick={() => handleSelectCotizacion(cotizacion)}
-                        >
-                          <div className="font-medium text-sm text-gray-800">{cotizacion.numeroCotizacion}</div>
-                          <div className="text-xs text-gray-600">{cotizacion.clienteNombre}</div>
-                          <div className="text-xs font-semibold text-green-600">S/. {parseFloat(cotizacion.totalCotizacion || 0).toFixed(2)}</div>
-                          <div className="text-xs text-gray-500">
-                            {cotizacion.fechaCreacion?.toDate?.() ? 
-                              cotizacion.fechaCreacion.toDate().toLocaleDateString() : 
-                              'Fecha N/A'
-                            }
-                          </div>
-                        </div>
-                      ))
-                    )}
-                  </div>
+      <div className="max-h-100 overflow-y-auto space-y-2">
+        {cotizacionesPendientes.length === 0 ? (
+          <p className="text-gray-500 text-center py-4">No hay cotizaciones en borrador</p>
+        ) : (
+          cotizacionesPendientes.map(cotizacion => (
+            <div
+              key={cotizacion.id}
+              className={`p-3 border rounded-lg cursor-pointer transition-all hover:shadow-md ${
+                cotizacionActiva?.id === cotizacion.id
+                  ? 'bg-blue-50 border-blue-500 shadow-md'
+                  : 'bg-white hover:bg-gray-50 border-gray-200'
+              }`}
+              onClick={() => handleSelectCotizacion(cotizacion)}
+            >
+              <div className="font-medium text-sm text-gray-800">{cotizacion.numeroCotizacion}</div>
+              <div className="text-xs text-gray-600">{cotizacion.clienteNombre}</div>
+              <div className="text-xs font-semibold text-green-600">S/. {parseFloat(cotizacion.totalCotizacion || 0).toFixed(2)}</div>
+              <div className="text-xs text-gray-500">
+                {cotizacion.fechaCreacion?.toDate?.() ? 
+                  cotizacion.fechaCreacion.toDate().toLocaleDateString() : 
+                  'Fecha N/A'
+                }
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+
+    {/* Información de Cotización Activa - CON BOTÓN COLAPSABLE */}
+    {cotizacionActiva && (
+      <div className="bg-gray-50 rounded-lg overflow-hidden">
+        {/* Encabezado colapsable */}
+        <div 
+          className="p-4 bg-gray-100 cursor-pointer hover:bg-gray-200 transition-colors flex items-center justify-between"
+          onClick={() => setShowCotizacionDetails(!showCotizacionDetails)}
+        >
+          <h3 className="font-semibold text-lg text-gray-800">Datos de la Cotización</h3>
+          <div className={`transform transition-transform duration-200 ${showCotizacionDetails ? 'rotate-180' : ''}`}>
+            <svg className="w-5 h-5 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+            </svg>
+          </div>
+        </div>
+        
+        {/* Contenido colapsable */}
+        <div className={`transition-all duration-300 overflow-hidden ${showCotizacionDetails ? 'max-h-screen opacity-100' : 'max-h-0 opacity-0'}`}>
+          <div className="p-4 space-y-4">
+            {/* Cliente */}
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-2">Cliente:</label>
+              <Select
+                options={clienteOptions}
+                value={selectedCliente}
+                onChange={handleUpdateCliente}
+                placeholder="Seleccionar cliente..."
+                className="text-sm"
+                isClearable
+              />
+            </div>
+
+            {/* Empleado */}
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-2">Empleado:</label>
+              <Select
+                options={empleadoOptions}
+                value={selectedEmpleado}
+                onChange={handleUpdateEmpleado}
+                placeholder="Seleccionar empleado..."
+                className="text-sm"
+                isClearable
+              />
+            </div>
+
+            {/* Placa Moto */}
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-2">Placa Moto:</label>
+              <input
+                type="text"
+                value={placaMoto}
+                onChange={(e) => handleUpdatePlaca(e.target.value)}
+                placeholder="Ej: ABC-123"
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+              />
+            </div>
+
+            {/* Configuración de Pago */}
+            <div>
+              <div className="flex items-center justify-between mb-3">
+                <label className="block text-sm font-medium text-gray-700">Pago:</label>
+                <button
+                  type="button"
+                  onClick={openPaymentModal}
+                  className="inline-flex items-center px-3 py-1 border border-transparent text-sm font-medium rounded-lg text-blue-700 bg-blue-100 hover:bg-blue-200"
+                >
+                  <CreditCardIcon className="h-4 w-4 mr-1" />
+                  Configurar
+                </button>
+              </div>
+
+              <div className="bg-white border border-gray-200 rounded-lg p-3 space-y-2">
+                <div className="flex justify-between items-center">
+                  <span className="text-sm font-medium text-gray-700">Total:</span>
+                  <span className="text-lg font-bold text-gray-900">
+                    S/. {parseFloat(cotizacionActiva?.totalCotizacion || 0).toFixed(2)}
+                  </span>
                 </div>
-
-                {/* Información de Cotización Activa */}
-                {cotizacionActiva && (
-                  <div className="bg-gray-50 rounded-lg p-4">
-                    <h3 className="font-semibold text-lg mb-4 text-gray-800">Datos de la Cotización</h3>
-                    
-                    <div className="space-y-4">
-                      {/* Cliente */}
-                      <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-2">Cliente:</label>
-                        <Select
-                          options={clienteOptions}
-                          value={selectedCliente}
-                          onChange={handleUpdateCliente}
-                          placeholder="Seleccionar cliente..."
-                          className="text-sm"
-                          isClearable
-                        />
+                
+                {paymentData.isMixedPayment ? (
+                  <div className="space-y-1">
+                    {paymentData.paymentMethods.map((pm, index) => (
+                      <div key={index} className="flex justify-between items-center text-sm">
+                        <span className="inline-flex items-center">
+                          <span className="mr-1">{pm.icon}</span>
+                          {pm.label}
+                        </span>
+                        <span>S/. {pm.amount.toFixed(2)}</span>
                       </div>
-
-                      {/* Empleado */}
-                      <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-2">Empleado:</label>
-                        <Select
-                          options={empleadoOptions}
-                          value={selectedEmpleado}
-                          onChange={handleUpdateEmpleado}
-                          placeholder="Seleccionar empleado..."
-                          className="text-sm"
-                          isClearable
-                        />
-                      </div>
-
-                      {/* Placa Moto */}
-                      <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-2">Placa Moto:</label>
-                        <input
-                          type="text"
-                          value={placaMoto}
-                          onChange={(e) => handleUpdatePlaca(e.target.value)}
-                          placeholder="Ej: ABC-123"
-                          className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-                        />
-                      </div>
-
-                      {/* Configuración de Pago */}
-                      <div>
-                        <div className="flex items-center justify-between mb-3">
-                          <label className="block text-sm font-medium text-gray-700">Pago:</label>
-                          <button
-                            type="button"
-                            onClick={openPaymentModal}
-                            className="inline-flex items-center px-3 py-1 border border-transparent text-sm font-medium rounded-lg text-blue-700 bg-blue-100 hover:bg-blue-200"
-                          >
-                            <CreditCardIcon className="h-4 w-4 mr-1" />
-                            Configurar
-                          </button>
-                        </div>
-
-                        <div className="bg-white border border-gray-200 rounded-lg p-3 space-y-2">
-                          <div className="flex justify-between items-center">
-                            <span className="text-sm font-medium text-gray-700">Total:</span>
-                            <span className="text-lg font-bold text-gray-900">
-                              S/. {parseFloat(cotizacionActiva?.totalCotizacion || 0).toFixed(2)}
-                            </span>
-                          </div>
-                          
-                          {paymentData.isMixedPayment ? (
-                            <div className="space-y-1">
-                              {paymentData.paymentMethods.map((pm, index) => (
-                                <div key={index} className="flex justify-between items-center text-sm">
-                                  <span className="inline-flex items-center">
-                                    <span className="mr-1">{pm.icon}</span>
-                                    {pm.label}
-                                  </span>
-                                  <span>S/. {pm.amount.toFixed(2)}</span>
-                                </div>
-                              ))}
-                            </div>
-                          ) : (
-                            <div className="flex justify-between items-center text-sm">
-                              <span className="inline-flex items-center">
-                                <span className="mr-1">{paymentData.paymentMethods[0]?.icon}</span>
-                                {paymentData.paymentMethods[0]?.label}
-                              </span>
-                              <span>S/. {paymentData.paymentMethods[0]?.amount.toFixed(2)}</span>
-                            </div>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* Observaciones */}
-                      <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-2">Observaciones:</label>
-                        <textarea
-                          value={observaciones}
-                          onChange={(e) => handleUpdateObservaciones(e.target.value)}
-                          placeholder="Observaciones adicionales..."
-                          className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-                          rows="3"
-                        />
-                      </div>
-
-                      {/* Total */}
-                      <div className="bg-gradient-to-r from-green-50 to-green-100 p-4 rounded-lg border border-green-200">
-                        <div className="text-lg font-bold text-green-800">
-                          Total: S/. {parseFloat(cotizacionActiva.totalCotizacion || 0).toFixed(2)}
-                        </div>
-                      </div>
-
-                      {/* Botones de acción */}
-                      <div className="space-y-3">
-                        <button
-                          onClick={handleGuardarCotizacion}
-                          disabled={!selectedCliente || itemsCotizacionActiva.length === 0}
-                          className="w-full bg-yellow-600 hover:bg-yellow-700 disabled:bg-gray-400 disabled:cursor-not-allowed text-white px-4 py-3 rounded-lg flex items-center justify-center font-medium transition-colors"
-                        >
-                          <DocumentTextIcon className="h-5 w-5 mr-2" />
-                          Guardar como Pendiente
-                        </button>
-                        
-                        <button
-                          onClick={() => router.push('/cotizaciones')}
-                          className="w-full bg-blue-600 hover:bg-blue-700 text-white px-4 py-3 rounded-lg flex items-center justify-center font-medium transition-colors"
-                        >
-                          <CheckIcon className="h-5 w-5 mr-2" />
-                          Ver Todas las Cotizaciones
-                        </button>
-                      </div>
-                    </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="flex justify-between items-center text-sm">
+                    <span className="inline-flex items-center">
+                      <span className="mr-1">{paymentData.paymentMethods[0]?.icon}</span>
+                      {paymentData.paymentMethods[0]?.label}
+                    </span>
+                    <span>S/. {paymentData.paymentMethods[0]?.amount.toFixed(2)}</span>
                   </div>
                 )}
               </div>
+            </div>
+
+            {/* Observaciones */}
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-2">Observaciones:</label>
+              <textarea
+                value={observaciones}
+                onChange={(e) => handleUpdateObservaciones(e.target.value)}
+                placeholder="Observaciones adicionales..."
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                rows="3"
+              />
+            </div>
+
+            {/* Total */}
+            <div className="bg-gradient-to-r from-green-50 to-green-100 p-4 rounded-lg border border-green-200">
+              <div className="text-lg font-bold text-green-800">
+                Total: S/. {parseFloat(cotizacionActiva.totalCotizacion || 0).toFixed(2)}
+              </div>
+            </div>
+
+            {/* Botones de acción */}
+            <div className="space-y-3">
+              <button
+                onClick={handleGuardarCotizacion}
+                disabled={!selectedCliente || itemsCotizacionActiva.length === 0}
+                className="w-full bg-yellow-600 hover:bg-yellow-700 disabled:bg-gray-400 disabled:cursor-not-allowed text-white px-4 py-3 rounded-lg flex items-center justify-center font-medium transition-colors"
+              >
+                <DocumentTextIcon className="h-5 w-5 mr-2" />
+                Guardar como Pendiente
+              </button>
+              
+              <button
+                onClick={() => router.push('/cotizaciones')}
+                className="w-full bg-blue-600 hover:bg-blue-700 text-white px-4 py-3 rounded-lg flex items-center justify-center font-medium transition-colors"
+              >
+                <CheckIcon className="h-5 w-5 mr-2" />
+                Ver Todas las Cotizaciones
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    )}
+  </div>
 
               {/* Panel Derecho - Buscador y Items */}
-              <div className="col-span-12 lg:col-span-8">
+              <div className="col-span-12 lg:col-span-9">
                 {/* Buscador de Productos */}
                 <div className="bg-white border border-gray-200 rounded-lg mb-6 relative">
                   <div className="p-4">
@@ -1021,69 +1070,88 @@ const handleUpdateItem = async () => {
                   </div>
 
                   {/* Dropdown de productos */}
-                  {searchTerm.trim() !== '' && (
-                    <div className="absolute top-full left-0 right-0 bg-white border border-gray-200 rounded-b-lg shadow-lg z-40 max-h-80 overflow-y-auto">
-                      {isSearching ? (
-                        <div className="flex justify-center py-8">
-                          <div className="animate-spin rounded-full h-6 w-6 border-b-2 border-blue-600"></div>
-                        </div>
-                      ) : filteredProductos.length === 0 ? (
-                        <div className="p-4 text-center text-gray-500">
-                          <p>No se encontraron productos</p>
-                        </div>
-                      ) : (
-                        <div className="max-h-80">
-                          {filteredProductos.slice(0, 20).map(producto => (
-                            <div
-                              key={producto.id}
-                              className="p-4 hover:bg-gray-50 cursor-pointer border-b border-gray-100 last:border-b-0 transition-colors"
-                              onClick={() => {
-                                handleSelectProduct(producto);
-                                setSearchTerm('');
-                              }}
-                            >
-                              <div className="flex justify-between items-start">
-                                <div className="flex-1 min-w-0">
-                                  <h4 className="font-medium text-gray-900 truncate">
-                                    {producto.nombre} ({producto.codigoTienda})
-                                  </h4>
-                                  <p className="text-sm text-gray-600 truncate">
-                                    <span className="font-medium">Marca:</span> {producto.marca}
-                                  </p>
-                                  <p className="text-sm text-gray-600 truncate">
-                                    <span className="font-medium">Color:</span> {producto.color || 'N/A'}
-                                  </p>
-                                  <p className="text-sm text-gray-500">
-                                    <span className="font-medium">Stock:</span> {producto.stockActual}
-                                  </p>
-                                  {/* MOSTRAR MODELOS COMPATIBLES DESDE modelosCompatiblesTexto */}
-                                  {producto.modelosCompatiblesTexto && (
-                                    <p className="text-sm text-blue-600 truncate">
-                                      <span className="font-medium">Modelos:</span> {producto.modelosCompatiblesTexto}
-                                    </p>
-                                  )}
-                                </div>
-                                <div className="text-right flex-shrink-0 ml-4">
-                                  <p className="font-semibold text-green-600 text-lg">
-                                    S/. {parseFloat(producto.precioVentaDefault || 0).toFixed(2)}
-                                  </p>
-                                  <p className="text-sm text-gray-500">
-                                    Stock: {producto.stockActual || 0}
-                                  </p>
-                                </div>
-                              </div>
-                            </div>
-                          ))}
-                          {filteredProductos.length > 20 && (
-                            <div className="p-3 text-center text-sm text-gray-500 bg-gray-50">
-                              Mostrando 20 de {filteredProductos.length} resultados. Refina tu búsqueda para ver más.
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )}
+{searchTerm.trim() !== '' && (
+  <div className="absolute top-full left-0 right-0 bg-white border border-gray-200 rounded-b-lg shadow-lg z-40 max-h-80 overflow-y-auto">
+    {isSearching ? (
+      <div className="flex justify-center py-8">
+        <div className="animate-spin rounded-full h-6 w-6 border-b-2 border-blue-600"></div>
+      </div>
+    ) : filteredProductos.length === 0 ? (
+      <div className="p-4 text-center text-gray-500">
+        <p>No se encontraron productos</p>
+      </div>
+    ) : (
+      <div className="max-h-80">
+        {filteredProductos.slice(0, 20).map(producto => (
+          <div
+            key={producto.id}
+            className="px-4 py-3 hover:bg-gray-50 cursor-pointer border-b border-gray-100 last:border-b-0 transition-colors"
+            onClick={() => {
+              handleSelectProduct(producto);
+              setSearchTerm('');
+            }}
+          >
+            <div className="flex items-center justify-between gap-6">
+              {/* Información principal del producto */}
+              <div className="flex items-center gap-6 flex-1 min-w-0">
+                {/* Nombre y código */}
+                <div className="min-w-0 flex-shrink-0">
+                  <h4 className="font-medium text-gray-900 truncate text-sm">
+                    {producto.nombre} ({producto.codigoTienda})
+                  </h4>
                 </div>
+                
+                {/* Marca */}
+                <div className="flex-shrink-0">
+                  <span className="text-xs text-gray-500 uppercase tracking-wide">Marca:</span>
+                  <span className="ml-1 text-sm text-gray-700 font-medium">{producto.marca}</span>
+                </div>
+                
+                {/* Color */}
+                <div className="flex-shrink-0">
+                  <span className="text-xs text-gray-500 uppercase tracking-wide">Color:</span>
+                  <span className="ml-1 text-sm text-gray-700 font-medium">{producto.color || 'N/A'}</span>
+                </div>
+                
+                {/* Stock */}
+                <div className="flex-shrink-0">
+                  <span className="text-xs text-gray-500 uppercase tracking-wide">Stock:</span>
+                  <span className="ml-1 text-sm font-semibold text-gray-900">{producto.stockActual || 0}</span>
+                </div>
+                
+                {/* Modelos compatibles */}
+                {producto.modelosCompatiblesTexto && (
+                  <div className="flex-shrink-0 max-w-xs">
+                    <span className="text-xs text-gray-500 uppercase tracking-wide">Modelos:</span>
+                    <span className="ml-1 text-sm text-blue-700 font-medium truncate" title={producto.modelosCompatiblesTexto}>
+                      {producto.modelosCompatiblesTexto}
+                    </span>
+                  </div>
+                )}
+              </div>
+              
+              {/* Precio */}
+              <div className="text-right flex-shrink-0">
+                <p className="font-bold text-green-600 text-base">
+                  S/. {parseFloat(producto.precioVentaDefault || 0).toFixed(2)}
+                </p>
+                <p className="text-xs text-gray-500 uppercase tracking-wide">
+                  Precio Venta
+                </p>
+              </div>
+            </div>
+          </div>
+        ))}
+        {filteredProductos.length > 20 && (
+          <div className="p-3 text-center text-sm text-gray-500 bg-gray-50">
+            Mostrando 20 de {filteredProductos.length} resultados. Refina tu búsqueda para ver más.
+          </div>
+        )}
+      </div>
+    )}
+  </div>
+)}
+</div>
 
                 {/* Items de la Cotización */}
                 {!cotizacionActiva ? (
@@ -1101,127 +1169,151 @@ const handleUpdateItem = async () => {
                     </div>
 
                     <div className="p-4">
+                      {itemsCotizacionActiva.length === 0 ? (
+                        <div className="text-center py-12">
+                          <ShoppingCartIcon className="h-16 w-16 mx-auto mb-4 text-gray-300" />
+                          <h4 className="text-lg font-medium text-gray-600 mb-2">No hay productos en esta cotización</h4>
+                          <p className="text-gray-500">Usa el buscador arriba para encontrar y agregar productos</p>
+                        </div>
+                      ) : (
+                        <div className="bg-white rounded-lg overflow-hidden">
+                          {/* Tabla de items - USAR OVERFLOW RESPONSIVE */}
+                          <div className="overflow-x-auto">
+                            <table className="w-full border-collapse">
+                              {/* Encabezados */}
+                              <thead className="bg-blue-50">
+                              <tr className="border-b border-gray-300">
+                                <th className="px-3 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide">C. TIENDA</th>
+                                <th className="px-4 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide">PRODUCTO</th>
+                                <th className="px-3 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide">LOTE</th>
+                                <th className="px-3 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide">MARCA</th>
+                                <th className="px-3 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide">MEDIDA</th>
+                                <th className="px-3 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide">COLOR</th>
+                                <th className="px-3 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide">CANT.</th>
+                                <th className="px-3 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide">P. COMPRA</th>
+                                <th className="px-3 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide">P. VENTA</th>
+                                <th className="px-3 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide">P. VENTA MIN</th>
+                                <th className="px-3 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide">SUBTOTAL</th>
+                                <th className="px-3 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide">ACCIONES</th>
+                              </tr>
+                            </thead>
+                              
+                              {/* Cuerpo de la tabla */}
+                              <tbody>
+                                {itemsCotizacionActiva.map((item, index) => (
+                                  <tr key={item.id} className={index % 2 === 0 ? 'bg-white' : 'bg-gray-50'}>
+                                    {/* Código */}
+                                    <td className="px-3 py-3 text-center">
+                                      <span className="text-sm text-gray-900 font-medium">
+                                        {item.codigoTienda || 'N/A'}
+                                      </span>
+                                    </td>
+                                    {/* Nombre */}
+                                    <td className="px-4 py-3">
+                                      <div className="font-medium text-gray-900 text-sm">
+                                        {item.nombreProducto}
+                                      </div>
+                                    </td>
+                                    {/* NUEVA COLUMNA: LOTE */}
+                                    <td className="px-3 py-3 text-center">
+                                      <span className="text-xs bg-blue-100 text-blue-800 px-2 py-1 rounded-full font-medium">
+                                        {item.numeroLote || 'N/A'}
+                                      </span>
+                                    </td>
 
-                    {itemsCotizacionActiva.length === 0 ? (
-  <div className="text-center py-12">
-    <ShoppingCartIcon className="h-16 w-16 mx-auto mb-4 text-gray-300" />
-    <h4 className="text-lg font-medium text-gray-600 mb-2">No hay productos en esta cotización</h4>
-    <p className="text-gray-500">Usa el buscador arriba para encontrar y agregar productos</p>
-  </div>
-) : (
-  <div className="bg-white rounded-lg overflow-hidden">
-    {/* Tabla de items - USAR OVERFLOW RESPONSIVE */}
-    <div className="overflow-x-auto">
-      <table className="w-full border-collapse">
-        {/* Encabezados */}
-        <thead className="bg-blue-50">
-          <tr className="border-b border-gray-300">
-            <th className="px-4 py-3 text-left text-sm font-semibold text-gray-600 uppercase tracking-wide w-1/4">NOMBRE</th>
-            <th className="px-3 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide w-20">CÓDIGO</th>
-            <th className="px-3 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide w-24">MARCA</th>
-            <th className="px-3 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide w-16">CANT.</th>
-            <th className="px-3 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide w-24">P.V. UNIT.</th>
-            <th className="px-3 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide w-24">COLOR</th>
-            <th className="px-3 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide w-28">SUBTOTAL</th>
-            <th className="px-3 py-3 text-center text-sm font-semibold text-gray-600 uppercase tracking-wide w-24">ACCIONES</th>
-          </tr>
-        </thead>
-        
-        {/* Cuerpo de la tabla */}
-        <tbody>
-          {itemsCotizacionActiva.map((item, index) => (
-            <tr key={item.id} className={index % 2 === 0 ? 'bg-white' : 'bg-gray-50'}>
-              {/* Nombre */}
-              <td className="px-4 py-3">
-                <div className="font-medium text-gray-900 text-sm">
-                  {item.nombreProducto}
-                </div>
-              </td>
+                                    {/* Marca */}
+                                    <td className="px-3 py-3 text-center">
+                                      <span className="text-sm text-gray-700">
+                                        {item.marca || 'Sin marca'}
+                                      </span>
+                                    </td>
+                                    {/* Medida */}
+                                    <td className="px-3 py-3 text-center">
+                                      <span className="text-sm text-gray-700">
+                                        {item.medida || 'N/A'}
+                                      </span>
+                                    </td>
+                                    {/* Color */}
+                                    <td className="px-3 py-3 text-center">
+                                      <span className="text-sm text-gray-600" title={item.color || item.descripcion || 'N/A'}>
+                                        {item.color || item.descripcion || "N/A"}
+                                      </span>
+                                    </td>
 
-              {/* Código */}
-              <td className="px-3 py-3 text-center">
-                <span className="text-sm text-gray-900 font-medium">
-                  {item.codigoTienda || 'N/A'}
-                </span>
-              </td>
+                                    {/* Cantidad */}
+                                    <td className="px-3 py-3 text-center">
+                                      <span className="text-sm font-medium text-gray-900">
+                                        {item.cantidad}
+                                      </span>
+                                    </td>
+                                    
+                                    {/* Precio unitario */}
+                                    <td className="px-3 py-3 text-center">
+                                      <span className="text-sm font-medium text-gray-900">
+                                        S/. {parseFloat(item.precioCompraDefault || 0).toFixed(2)}
+                                      </span>
+                                    </td>
+                                    {/* Precio unitario */}
+                                    <td className="px-3 py-3 text-center">
+                                      <span className="text-sm font-medium text-gray-900">
+                                        S/. {parseFloat(item.precioVentaUnitario || 0).toFixed(2)}
+                                      </span>
+                                    </td>
+                                    {/* Precio unitario */}
+                                    <td className="px-3 py-3 text-center">
+                                      <span className="text-sm font-medium text-gray-900">
+                                        S/. {parseFloat(item.precioVentaMinimo || 0).toFixed(2)}
+                                      </span>
+                                    </td>
 
-              {/* Marca */}
-              <td className="px-3 py-3 text-center">
-                <span className="text-sm text-gray-700">
-                  {item.marca || 'Sin marca'}
-                </span>
-              </td>
+                                    {/* Subtotal */}
+                                    <td className="px-3 py-3 text-center">
+                                      <span className="text-sm font-semibold text-gray-900">
+                                        S/. {parseFloat(item.subtotal || 0).toFixed(2)}
+                                      </span>
+                                    </td>
 
-              {/* Cantidad */}
-              <td className="px-3 py-3 text-center">
-                <span className="text-sm font-medium text-gray-900">
-                  {item.cantidad}
-                </span>
-              </td>
+                                    {/* Acciones */}
+                                    <td className="px-3 py-3 text-center">
+                                      <div className="flex justify-center space-x-2">
+                                        <button
+                                          onClick={() => handleEditItem(item)}
+                                          className="text-blue-600 hover:text-blue-800 p-1 rounded hover:bg-blue-50 transition-colors"
+                                          title="Editar"
+                                        >
+                                          <PencilIcon className="h-4 w-4" />
+                                        </button>
+                                        <button
+                                          onClick={() => handleRemoveItem(item.id, item.subtotal)}
+                                          className="text-red-600 hover:text-red-800 p-1 rounded hover:bg-red-50 transition-colors"
+                                          title="Eliminar"
+                                        >
+                                          <TrashIcon className="h-4 w-4" />
+                                        </button>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
 
-              {/* Precio unitario */}
-              <td className="px-3 py-3 text-center">
-                <span className="text-sm font-medium text-gray-900">
-                  S/. {parseFloat(item.precioVentaUnitario || 0).toFixed(2)}
-                </span>
-              </td>
-
-              {/* Color - ASEGURAR QUE USE EL CAMPO CORRECTO */}
-              <td className="px-3 py-3 text-center">
-                <span className="text-sm text-gray-600" title={item.color || item.descripcion || 'N/A'}>
-                  {/* Mostrar color, si no hay color mostrar descripcion, si no N/A */}
-                  {item.color || item.descripcion || "N/A"}
-                </span>
-              </td>
-
-              {/* Subtotal */}
-              <td className="px-3 py-3 text-center">
-                <span className="text-sm font-semibold text-gray-900">
-                  S/. {parseFloat(item.subtotal || 0).toFixed(2)}
-                </span>
-              </td>
-
-              {/* Acciones */}
-              <td className="px-3 py-3 text-center">
-                <div className="flex justify-center space-x-2">
-                  <button
-                    onClick={() => handleEditItem(item)}
-                    className="text-blue-600 hover:text-blue-800 p-1 rounded hover:bg-blue-50 transition-colors"
-                    title="Editar"
-                  >
-                    <PencilIcon className="h-4 w-4" />
-                  </button>
-                  <button
-                    onClick={() => handleRemoveItem(item.id, item.subtotal)}
-                    className="text-red-600 hover:text-red-800 p-1 rounded hover:bg-red-50 transition-colors"
-                    title="Eliminar"
-                  >
-                    <TrashIcon className="h-4 w-4" />
-                  </button>
-                </div>
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-
-    {/* Total final */}
-    <div className="bg-gradient-to-r from-blue-600 to-blue-700 text-white px-6 py-4 border-t border-gray-300">
-      <div className="flex justify-between items-center">
-        <div>
-          <h3 className="text-lg font-semibold">Total de la Cotización</h3>
-          <p className="text-blue-100 text-sm">{itemsCotizacionActiva.length} producto{itemsCotizacionActiva.length !== 1 ? 's' : ''}</p>
-        </div>
-        <div className="text-right">
-          <div className="text-3xl font-bold">
-            S/. {parseFloat(cotizacionActiva.totalCotizacion || 0).toFixed(2)}
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
-)}
+                          {/* Total final */}
+                          <div className="bg-gradient-to-r from-blue-600 to-blue-700 text-white px-6 py-4 border-t border-gray-300">
+                            <div className="flex justify-between items-center">
+                              <div>
+                                <h3 className="text-lg font-semibold">Total de la Cotización</h3>
+                                <p className="text-blue-100 text-sm">{itemsCotizacionActiva.length} producto{itemsCotizacionActiva.length !== 1 ? 's' : ''}</p>
+                              </div>
+                              <div className="text-right">
+                                <div className="text-3xl font-bold">
+                                  S/. {parseFloat(cotizacionActiva.totalCotizacion || 0).toFixed(2)}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
@@ -1231,8 +1323,8 @@ const handleUpdateItem = async () => {
         </div>
       </div>
 
-      {/* Modal de Cantidad y Precio */}
-      {/* Modal de Cantidad y Precio - VERSIÓN MEJORADA */}
+     {/* Modal de Cantidad y Precio - VERSIÓN MEJORADA */}
+{/* Modal de Cantidad y Precio - VERSIÓN CORREGIDA CON PRECIO MÍNIMO */}
 <Transition.Root show={showQuantityModal} as={Fragment}>
   <Dialog as="div" className="relative z-50" onClose={setShowQuantityModal}>
     <Transition.Child
@@ -1303,6 +1395,20 @@ const handleUpdateItem = async () => {
                           <span className="text-gray-600">{selectedProduct.color || 'N/A'}</span>
                         </div>
                       </div>
+                      
+                      {/* AGREGAR ESTA SECCIÓN QUE FALTABA - Mostrar precio de venta mínimo */}
+                      <div className="mt-4 p-3 bg-yellow-50 border border-yellow-200 rounded-lg">
+                        <div className="flex justify-between items-center">
+                          <span className="text-sm font-medium text-yellow-800">
+                            Precio Venta Mínimo:
+                          </span>
+                          <span className="text-lg font-bold text-yellow-900">
+                            S/. {parseFloat(selectedProduct.precioVentaMinimo || 0).toFixed(2)}
+                          </span>
+                        </div>
+                        <p className="text-xs text-yellow-700 mt-1">
+                        </p>
+                      </div>
                     </div>
 
                     <div className="grid grid-cols-2 gap-6">
@@ -1330,8 +1436,17 @@ const handleUpdateItem = async () => {
                           onChange={(e) => setPrecioVenta(parseFloat(e.target.value) || 0)}
                           min="0"
                           step="0.01"
-                          className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent text-lg"
+                          className={`w-full px-4 py-3 border rounded-lg focus:ring-2 focus:border-transparent text-lg ${
+                            precioVenta < parseFloat(selectedProduct.precioVentaMinimo || 0)
+                              ? 'border-red-300 focus:ring-red-500 bg-red-50'
+                              : 'border-gray-300 focus:ring-blue-500'
+                          }`}
                         />
+                        {precioVenta < parseFloat(selectedProduct.precioVentaMinimo || 0) && (
+                          <p className="text-red-600 text-sm mt-1 font-medium">
+                            ⚠️ Precio por debajo del mínimo permitido
+                          </p>
+                        )}
                       </div>
                     </div>
 
