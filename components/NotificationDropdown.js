@@ -7,7 +7,8 @@ import {
   XMarkIcon,
   CheckIcon,
   EyeIcon,
-  GiftIcon
+  GiftIcon,
+  ExclamationTriangleIcon
 } from '@heroicons/react/24/outline';
 
 const NotificationDropdown = () => {
@@ -41,6 +42,9 @@ const NotificationDropdown = () => {
     // Redirigir según el tipo de notificación
     if (notification.type.startsWith('birthday') && notification.clienteId) {
       router.push(`/clientes/${notification.clienteId}`);
+    } else if (notification.type === 'low_stock' && notification.productoId) {
+      // Opcional: redirigir a la página del producto
+      router.push(`/productos/${notification.productoId}`);
     }
     
     setIsOpen(false);
@@ -51,6 +55,8 @@ const NotificationDropdown = () => {
       case 'birthday_today':
       case 'birthday_tomorrow':
         return <GiftIcon className="h-5 w-5 text-pink-500" />;
+      case 'low_stock':
+        return <ExclamationTriangleIcon className="h-5 w-5 text-red-500" />;
       default:
         return <BellIcon className="h-5 w-5 text-blue-500" />;
     }
@@ -149,6 +155,18 @@ const NotificationDropdown = () => {
                         <p className="text-sm text-gray-500 mt-1 break-words">
                           {notification.message}
                         </p>
+                        
+                        {/* Mostrar códigos de producto si existen */}
+                        {notification.codigoInfo && notification.codigoInfo.length > 0 && (
+                          <div className="mt-2 bg-gray-50 border border-gray-200 rounded-md p-2">
+                            {notification.codigoInfo.map((codigo, index) => (
+                              <div key={index} className="text-xs font-mono text-gray-600 mb-1 last:mb-0">
+                                {codigo}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        
                         <p className="text-xs text-gray-400 mt-2">
                           {formatNotificationTime(notification.date)}
                         </p>

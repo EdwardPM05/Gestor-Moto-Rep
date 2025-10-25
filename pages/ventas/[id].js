@@ -296,10 +296,6 @@ const VentaDetailPage = () => {
             {renderPaymentMethods()}
 
             <div className="flex items-center text-gray-700">
-              <ReceiptPercentIcon className="h-5 w-5 mr-2 text-gray-500" />
-              <p><span className="font-semibold">Descuento:</span> {parseFloat(venta.descuentoPorcentaje || 0).toFixed(0)}%</p>
-            </div>
-            <div className="flex items-center text-gray-700">
               <p><span className="font-semibold">Registrado por:</span> {venta.empleadoId || 'Desconocido'}</p>
             </div>
 

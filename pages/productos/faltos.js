@@ -317,7 +317,7 @@ const ProductosFaltantesPage = () => {
                   {displayedProductos.map((producto, index) => {
                     const deficit = (producto.stockReferencialUmbral || 0) - (producto.stockActual || 0);
                     return (
-                      <tr key={producto.id} className={index % 2 === 0 ? 'bg-white' : 'bg-red-50'}>
+                      <tr key={producto.id} className={index % 2 === 0 ? 'bg-white' : ''}>
                         {/* CÓDIGO */}
                         <td className="border border-gray-300 px-3 py-2 text-sm text-center">
                           <div className="font-medium text-gray-900">{producto.codigoTienda || 'N/A'}</div>

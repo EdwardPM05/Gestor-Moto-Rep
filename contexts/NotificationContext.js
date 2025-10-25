@@ -106,20 +106,16 @@ export const NotificationProvider = ({ children }) => {
         const codigoProveedor = producto.codigoProveedor || 'N/A';
         const codigoTienda = producto.codigoTienda || 'N/A';
         
-        // Construir el mensaje con los códigos
-        let message = `${producto.nombre || 'Producto'} tiene ${currentStock} unidades`;
+        // Mensaje principal solo con el producto y stock
+        const message = `${producto.nombre || 'Producto'} tiene ${currentStock} unidades`;
         
-        // Agregar información de códigos si están disponibles
+        // Preparar códigos como array separado para renderizar en el componente
         const codigoInfo = [];
         if (codigoProveedor !== 'N/A') {
-          codigoInfo.push(`C.Prov: ${codigoProveedor}`);
+          codigoInfo.push(`C.Proveedor: ${codigoProveedor}`);
         }
         if (codigoTienda !== 'N/A') {
           codigoInfo.push(`C.Tienda: ${codigoTienda}`);
-        }
-        
-        if (codigoInfo.length > 0) {
-          message += ` • ${codigoInfo.join(' • ')}`;
         }
 
         lowStockNotifications.push({
@@ -127,6 +123,7 @@ export const NotificationProvider = ({ children }) => {
           type: 'low_stock',
           title: title,
           message: message,
+          codigoInfo: codigoInfo, // Array de códigos para renderizar por separado
           productoId: producto.id,
           productoName: producto.nombre || 'Producto sin nombre',
           currentStock: currentStock,

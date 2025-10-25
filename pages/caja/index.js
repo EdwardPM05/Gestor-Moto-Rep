@@ -374,7 +374,7 @@ const debugCierreCaja = () => {
     const efectivoFinal = Math.max(0, dineroInicial + totalesDelDia.efectivo - dineroEnCaja.totalRetiros);
     
     const templateParams = {
-      to_email: 'leviatan05xs2@gmail.com',
+      to_email: 'gestormotorep@gmail.com',
       subject: `Resumen de Caja - ${fechaString}`,
       fecha_caja: fechaString,
       dinero_inicial: formatCurrency(dineroInicial),
